@@ -153,22 +153,17 @@ impl ModStore {
         }
     }
 
+    /// Fetches up to 5 mods at a time. The paths come back in the order of `mods`, so callers can
+    /// zip them with their mod list. (This used `buffer_unordered`, which returns them in the order
+    /// the downloads finished: one mod.io download among local files shifted every later path by
+    /// one, and `integrate` installed each UE4SSL mod's DLL/JS into the next mod's folder.)
     pub async fn fetch_mods(
         &self,
         mods: &[&ModResolution],
         update: bool,
         tx: Option<Sender<FetchProgress>>,
     ) -> Result<Vec<PathBuf>, ProviderError> {
-        use futures::stream::{self, StreamExt, TryStreamExt};
-
-        stream::iter(
-            mods.iter()
-                .map(|res| self.fetch_mod(res, update, tx.clone())),
-        )
-        .boxed() // without this the future becomes !Send https://github.com/rust-lang/rust/issues/104382
-        .buffer_unordered(5)
-        .try_collect::<Vec<_>>()
-        .await
+        self.fetch_mods_ordered(mods, update, tx).await
     }
 
     pub async fn fetch_mods_ordered(
@@ -241,5 +236,127 @@ impl ModStore {
         self.get_provider(&spec.url)
             .unwrap()
             .get_version_name(spec, self.cache.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Test-only provider for `delay://<ms>/<name>` URLs: `fetch_mod` sleeps `<ms>` and returns
+    /// `/fetched/<name>`, so mods finish downloading in a different order than they were asked for
+    /// (like a mod.io download among local files).
+    #[derive(Debug)]
+    struct DelayProvider;
+
+    const DELAY_PROVIDER_ID: &str = "test-delay";
+
+    inventory::submit! {
+        super::super::ProviderFactory {
+            id: DELAY_PROVIDER_ID,
+            new: |_| Ok(Arc::new(DelayProvider)),
+            can_provide: |url| url.starts_with("delay://"),
+            parameters: &[],
+        }
+    }
+
+    fn parse(url: &str) -> (u64, &str) {
+        let (ms, name) = url
+            .strip_prefix("delay://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        (ms.parse().unwrap(), name)
+    }
+
+    #[async_trait::async_trait]
+    impl ModProvider for DelayProvider {
+        async fn resolve_mod(
+            &self,
+            spec: &ModSpecification,
+            _update: bool,
+            _cache: ProviderCache,
+        ) -> Result<ModResponse, ProviderError> {
+            Ok(ModResponse::Resolve(info(spec)))
+        }
+        async fn fetch_mod(
+            &self,
+            res: &ModResolution,
+            _update: bool,
+            _cache: ProviderCache,
+            _blob_cache: &BlobCache,
+            _tx: Option<Sender<FetchProgress>>,
+        ) -> Result<PathBuf, ProviderError> {
+            let (ms, name) = parse(&res.url.0);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(PathBuf::from("/fetched").join(name))
+        }
+        async fn update_cache(&self, _cache: ProviderCache) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn check(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn get_mod_info(&self, spec: &ModSpecification, _cache: ProviderCache) -> Option<ModInfo> {
+            Some(info(spec))
+        }
+        fn is_pinned(&self, _spec: &ModSpecification, _cache: ProviderCache) -> bool {
+            true
+        }
+        fn get_version_name(
+            &self,
+            _spec: &ModSpecification,
+            _cache: ProviderCache,
+        ) -> Option<String> {
+            None
+        }
+    }
+
+    fn info(spec: &ModSpecification) -> ModInfo {
+        let (_, name) = parse(&spec.url);
+        ModInfo {
+            provider: DELAY_PROVIDER_ID,
+            name: name.to_string(),
+            spec: spec.clone(),
+            versions: vec![],
+            resolution: ModResolution::resolvable(spec.url.clone().into()),
+            suggested_require: false,
+            suggested_dependencies: vec![],
+            modio_tags: None,
+            modio_id: None,
+        }
+    }
+
+    /// Profile order: native mods around one mod that has to be downloaded first. Callers zip the
+    /// returned paths with the mod list (`integrate` names `ue4ss/mods/<folder>` after the mod and
+    /// fills it from the path), so the paths must come back in the order they were asked for.
+    #[tokio::test]
+    async fn fetch_mods_keeps_request_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ModStore::new(tmp.path(), &HashMap::new()).unwrap();
+        let urls = [
+            "delay://0/AntiLag.zip",
+            "delay://0/CDCompat.zip",
+            "delay://200/dwarf-builds",
+            "delay://0/CarryAssist.zip",
+            "delay://50/CombatAssist.zip",
+            "delay://0/DisplayIdentity.zip",
+        ];
+        let res = urls
+            .iter()
+            .map(|u| ModResolution::resolvable(u.to_string().into()))
+            .collect::<Vec<_>>();
+        let res = res.iter().collect::<Vec<_>>();
+        let expected = urls
+            .iter()
+            .map(|u| PathBuf::from("/fetched").join(parse(u).1))
+            .collect::<Vec<_>>();
+
+        assert_eq!(store.fetch_mods(&res, false, None).await.unwrap(), expected);
+        assert_eq!(
+            store.fetch_mods_ordered(&res, false, None).await.unwrap(),
+            expected
+        );
     }
 }

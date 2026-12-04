@@ -40,6 +40,14 @@ confirm the native DLL prompt. The UE4SS.Lite runtime is downloaded automaticall
   did not create, and loader files that were already there before mint, are left alone. Mods
   removed from the profile are deleted on the next install; a mod's own files (e.g. its `.log`)
   survive reinstalling it.
+- **Fixed after ue4ssl-0.1.2: folders could get the wrong mod's DLL/JS** when a profile mixed
+  local files with a mod that had to be downloaded from mod.io. The command line
+  (`mint profile` / `mint integrate`) fetched mods in parallel and took the file paths back in the
+  order the downloads *finished*, then paired them with the mod list in profile order. One slow
+  mod.io download shifted every later pair by one, so `ue4ss/mods/<mod>/` got the next mod's
+  `main.dll` / `js/`, a pak-only mod got a folder, and the last DLL mod's folder went missing. The
+  GUI already kept the order and was not affected. Fetching now always returns paths in request
+  order (`ModStore::fetch_mods`, test `fetch_mods_keeps_request_order`).
 
 What mint looks for in a mod `.zip` (any combination is allowed):
 
