@@ -1,7 +1,6 @@
 # mintfixed：ue4ss/mods 資料夾錯位（2026-12-04）＋ Dwarf Builds 查證
 
-狀態：**程式都寫好、推上分支了，但 Rust 部分還沒編譯、還沒跑測試**（Arthur 在 omarchy 玩遊戲，編譯被禁止）。
-`drg-manager`（Python）的新功能已經在隔離副本上試過不需要整合的部分。
+狀態（2026-12-05 01:00 更新）：**編譯、全套測試、隔離副本演練都做完了，全部通過。** 新版還沒換上（由主代理換），分支沒合併。結果見第 8 節。
 
 - mintfixed 分支 `fix/ue4ssl-folder-order`，commit `9277952`（沒併進 `ue4ssl`）
 - drg-manager 分支 `modio-url-verify`，commit `f101138`、`7364d34`（沒併進 `main`）
@@ -182,3 +181,43 @@ cp /mnt/data/drgmod/work/mintfixed-shuffle/drg-manager.bak-e9dc580 ~/.local/bin/
 `target/fix` 第一次 build 會從頭編（不共用 `target/` 的快取），會比較久。
 
 最後：兩個分支都還沒合併。驗證過以後，mintfixed `fix/ue4ssl-folder-order` → `ue4ssl`、drg-manager `modio-url-verify` → `main`，要 Arthur 點頭才合。
+
+## 8. 2026-12-05 00:45–01:00 編譯、測試、演練結果
+
+每個重步驟前都跑了 `drg-manager status`，都是 `running nothing`。真的遊戲目錄、正式 MintCat DB、`~/.local/bin/mintfixed`、`~/.local/bin/drg-manager` 都沒動（`target/dist/mint` 的 sha256 編譯前後都是 `858fc146…`）。
+
+**測試（分支 `fix/ue4ssl-folder-order`，HEAD `f219806`）**
+- `cargo fmt --all -- --check`：通過
+- `cargo test`：lib **23 passed、0 failed、1 ignored**（`download_from_mintcat` 要連網，本來就 ignore）；`tests/tests.rs` **10 passed**。新測試 `fetch_mods_keeps_request_order` ok。
+- `cargo clippy --all-features -- -D warnings`：**0 個警告、0 錯誤**（只有相依套件的 future-incompat 提示）
+- `tools/test_migrate_from_mintcat.py`：**8 個 OK**
+- 不需要再改程式碼，沒有新 commit。
+
+**新 build**：`~/Projects/mintfixed/target/fix/dist/mint`，`mint ue4ssl-0.1.2-3-gf219806`，59,011,072 bytes，預設 features（有內嵌 hook）。編譯 2 分 54 秒。
+
+**演練**（`/mnt/data/drgmod/work/mintfixed-shuffle/rehearse.sh`，00:51 重新複製 MintCat DB＋mint 設定＋mint 快取，含主代理 00:45 加的 1576；從**複製的**快取刪掉 Dwarf Builds 的 blob，讓 mint 真的去 mod.io 下載）：
+
+| 情境 | mint | 結果 |
+|---|---|---|
+| 1. 停用 1575、啟用 mod.io 版 1574（`rehearse.sh`） | 新 | mint log 有 `downloading mod …dwarf-builds#6546535/8562278`；verify 19 個全 ok；沒有 `Dwarf Builds/`；DisplayIdentity 在；`mods_P.pak` 有 50 個 `_DwarfBuilds/` 條目；11 個 main.dll hash 跟表完全一樣 |
+| 2. 同一份副本、同樣條件，直接跑 `mintfixed profile`（反面對照） | **舊** | **重現 bug**：9 個資料夾裝錯、DisplayIdentity 消失、多出 `Dwarf Builds/` 裝 AntiLag 的檔，跟 12-04 23:14 一模一樣。verify 抓到 17 項錯誤 |
+| 3. `drg-manager add https://mod.io/g/drg/m/dwarf-builds`（副本 DB 先刪掉 1574） | 舊 | **拒絕**（exit 3），DB 沒被改（dwarf-builds 0 筆） |
+| 4. 同上 | 新 | 放行：MintCat 副本新增 1577（資料夾 mod.io、啟用、「no mod.io dependencies」）→ 防丟檢查 ok → 下載 → 整合 → **自動 verify 19 個全 ok** |
+| 5. `drg-manager disable 1576`（本機 pak；有一個沒快取的 mod.io mod 啟用中） | 舊 | 整合後**自動 verify 抓到錯位**，指令 exit 1，並顯示「do not play with this install」 |
+| 6. `drg-manager enable 1576`，在情境 5 弄壞的副本上 | 新 | 修回來：verify 19 個全 ok，`Dwarf Builds/` 被移除，DisplayIdentity 回來，AntiLag 的 `AntiLag.log` 保留 |
+
+**情境 5 的意思（新發現）**：防呆只擋「加入／啟用 mod.io mod」。換新版之前，如果 profile 裡已經有一個啟用中、但 mint 快取裡沒有檔案的 mod.io mod（例如 mod.io 出了新版、或快取被清掉），用**舊** mint 對**任何** mod 做 enable/disable 都會錯位。新的 drg-manager 至少會在整合後馬上偵測到、讓指令失敗。換上新 mint 以後就不會發生。現在 Arthur 的 78 個啟用中 mod.io mod 都在快取裡，所以目前沒事。
+
+**換上新版的指令**（跟第 7 節相同，順序：先 mint 後 drg-manager）：
+```bash
+drg-manager status --json                                    # processes 裡沒有 game
+ln -sf ~/Projects/mintfixed/target/fix/dist/mint ~/.local/bin/mintfixed
+~/.local/bin/mintfixed --version                             # mint ue4ssl-0.1.2-3-gf219806
+cp ~/.local/bin/drg-manager /mnt/data/drgmod/work/mintfixed-shuffle/drg-manager.bak-e9dc580
+cp /mnt/data/drgmod/work/mintfixed-shuffle/drg-manager-new.py ~/.local/bin/drg-manager
+drg-manager verify                                           # 唯讀，應該 19 個 ok
+# 還原
+ln -sf ~/Projects/mintfixed/target/dist/mint ~/.local/bin/mintfixed
+cp /mnt/data/drgmod/work/mintfixed-shuffle/drg-manager.bak-e9dc580 ~/.local/bin/drg-manager
+```
+`drg-manager-new.py` = drg-manager 分支 `modio-url-verify` HEAD `7364d34`（sha256 `ee23efa6…`，兩邊比對過）。新版判斷 mint 有沒有修正，靠 `git -C ~/Projects/mintfixed merge-base --is-ancestor 9277952 <版本裡的 hash>`，所以 `~/Projects/mintfixed` 要保留這個 commit（切到別的分支沒關係，不要刪 repo）。
